@@ -12,7 +12,7 @@ Bring **Dungeon Crawl Stone Soup** to life with a zero-dependency AI companion b
 ## Key Features
 
 - **Multi-Role AI Cast:**
-  - **Gods & Xom:** Every deity whispers in their true canonical character (parsed directly from DCSS `dat/descript/gods.txt`), reacting to conversions, piety shifts, floor descents/ascents, your undead/allied retinue, and Xom's fleeting amusement.
+  - **Gods:** Every deity whispers in their true canonical character (parsed directly from DCSS `dat/descript/gods.txt`), reacting to conversions, piety shifts, floor descents/ascents, your undead/allied retinue, and Xom's fleeting amusement.
   - **Pre-emptive Tactical Advisor:** Monitors threat scores, incoming debuffs, poison survival, and HP drops to recommend concrete actions using only your actual potions, scrolls, wands, memorised/library spells, and top skills.
   - **Named Unrandart Evaluation:** Automatically detects named unrandart artefacts spotted on the floor or wielded by foes, reads their canonical lore from `dat/descript/unrand.txt`, and triggers an instant build & cross-training verdict from the Advisor alongside a live reaction from the Spectator.
   - **Biologically Grounded Monsters & Allies:** Unique bosses and sapient foes taunt you in character (using `dat/descript/monsters.txt`), while beasts, constructs, and mindless undead react through vivid third-person physical behavior.
