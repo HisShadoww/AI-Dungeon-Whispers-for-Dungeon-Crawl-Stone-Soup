@@ -10,7 +10,11 @@ import urllib.request
 import urllib.error
 from collections import deque
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
 
 def detect_dcss_settings_dir() -> str:
     appdata = os.environ.get("APPDATA", "")
@@ -731,7 +735,7 @@ def call_llm(system_prompt: str, user_prompt: str, max_tokens: int = 250, temp: 
 
     headers = {"Content-Type": "application/json"}
     if "4315" in url_lower or "player2" in url_lower:
-        headers["player2-game-key"] = "01a236e7-dbdc-73b2-ba53-0ba03e942661"
+        headers["player2-game-key"] = "01a26904-736c-7404-878a-f7054476beb6"
     if config.get("api_key"):
         headers["Authorization"] = f"Bearer {config['api_key']}"
 
