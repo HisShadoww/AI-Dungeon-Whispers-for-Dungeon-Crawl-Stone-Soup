@@ -50,11 +50,15 @@ Crawl/
 ```
 
 ### 2. Run the Bridge
-Open a terminal in your DCSS folder and run:
-```bash
-python dcss_bridge.py
-```
-*(Or `py dcss_bridge.py` on Windows.)*
+- **Windows (Standalone Executable):** Download `dcss_bridge.exe` from the **Releases** page, place it directly in your DCSS folder (next to `crawl-tiles.exe` and `settings/ai_whispers.lua`), and double-click it to launch.
+- **Python (Windows / Linux / macOS):** Open a terminal in your DCSS folder and run:
+  ```bash
+  python dcss_bridge.py
+  ```
+  *(Or `py dcss_bridge.py` on Windows.)*
+
+> **Tip:** Both `dcss_bridge.exe` and `dcss_bridge.py` must stay inside your DCSS root folder so they can locate the game executable and `dat/descript/` lore files—feel free to create a **desktop shortcut** pointing to them for convenient one-click launching!
+
 
 ### 3. Automatic `init.txt` Setup (Safe & Non-Destructive)
 On first launch, `dcss_bridge.py` automatically locates your DCSS configuration (`settings/init.txt`, `%APPDATA%\crawl\settings\init.txt` on Windows, or `~/.crawl/settings/init.txt` / `~/.crawlrc` on Linux/macOS):
