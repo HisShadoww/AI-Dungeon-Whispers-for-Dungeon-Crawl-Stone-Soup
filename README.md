@@ -69,7 +69,7 @@ Bring **Dungeon Crawl Stone Soup** to life with a zero-dependency AI companion b
    ```
 2. **(Automatic)** On first launch, the bridge automatically appends `lua_file = ai_whispers.lua` to your `settings/init.txt` (creating a `init.txt.bak` backup first).
 3. **LLM Backend:**
-   - **Player2 App (Recommended):** Simply have the Player2 desktop app running — the bridge connects automatically to `http://localhost:4315/v1/chat/completions` (and `http://localhost:4315/v1/tts/speak` for voice).
+   - **Player2 App:** Simply have the Player2 desktop app running — the bridge connects automatically to `http://localhost:4315/v1/chat/completions` (and `http://localhost:4315/v1/tts/speak` for voice).
    - **Local LLM (LM Studio / Ollama / KoboldCpp):** Set your LLM API URL in `[4] LLM & Game Edition` (e.g., `http://localhost:1234/v1/chat/completions` or `http://localhost:11434/v1/chat/completions`).
 4. Run `dcss_bridge.exe` (or `python dcss_bridge.py`), configure your preferences in the console menu, and press **Enter** to launch DCSS.
 
