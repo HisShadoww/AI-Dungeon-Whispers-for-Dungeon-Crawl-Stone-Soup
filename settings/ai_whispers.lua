@@ -1,4 +1,4 @@
--- AI Dungeon Whispers v0.4.0 (Overlay Edition) for Dungeon Crawl Stone Soup 0.35+
+-- AI Dungeon Whispers v0.4.1 (Overlay Edition) for Dungeon Crawl Stone Soup 0.35+
 
 local last_req_id = 0
 local last_talk_turn = -50
@@ -22,9 +22,29 @@ local speaker_logs = {
     GOD = {},
     HERO = {}
 }
+local speaker_notable = {
+    SPECTATOR = 0,
+    GOD = 0,
+    HERO = 0
+}
+
+
+local function is_notable_msg(msg)
+    local m = msg:lower()
+    if m:find("^there is a stone staircase") or m:find("^there is an escape hatch")
+        or m:find("^you open the") or m:find("^you close the")
+        or m:find("^you enter the shallow water") or m:find("^moving in this stuff")
+        or m:find("^you climb ") or m:find("^your mindless puppets")
+        or m:find("^this square is wreathed") or m:find("^you can't see that place")
+        or m:find("^you now have %d+ gold") then
+        return false
+    end
+    return true
+end
 
 local function consume_speaker_log(role_key)
     local buf = speaker_logs[role_key]
+    speaker_notable[role_key] = 0
     if not buf or #buf == 0 then
         return "none"
     end
@@ -32,6 +52,7 @@ local function consume_speaker_log(role_key)
     speaker_logs[role_key] = {}
     return res
 end
+
 
 local function peek_all_logs()
     local seen = {}
@@ -150,17 +171,16 @@ local function get_spells_and_skills()
                 if not mem_set[sname] then
                     local lvl = safe_call(spells.level, nil, sp)
                     local fail = safe_call(spells.fail, nil, sp)
-                    if lvl and fail then
+                    if lvl and fail and fail < 75 then
                         table.insert(lib_list, string.format("%s(L%d,fail:%d%%)", sname, lvl, fail))
-                    elseif lvl then
+                    elseif lvl and not fail then
                         table.insert(lib_list, string.format("%s(L%d)", sname, lvl))
-                    else
-                        table.insert(lib_list, sname)
                     end
                 end
             end
         end
     end
+
 
     local mem_str = (#sp_list > 0) and table.concat(sp_list, ", ") or "none"
     local lib_str = (#lib_list > 0) and table.concat(lib_list, ", ") or "none"
@@ -194,10 +214,13 @@ local function scan_environment()
     local max_threat = 0
     local total_threat_score = 0
     local enemy_list = {}
+    local ally_list = {}
     local new_unique = nil
     local talkative_foe = nil
     local best_foe_threat = -1
     local ally_candidate = nil
+    local best_ally_score = -1
+
 
     for x = -r, r do
         for y = -r, r do
@@ -229,18 +252,25 @@ local function scan_environment()
                             desc = sanitize(safe_call(m.desc, "", m))
                         }
                     end
-                elseif not ally_candidate then
+                else
                     local m_low = mname:lower()
-                    local is_flora = m_low:find("plant") or m_low:find("fungus") or m_low:find("bush") or m_low:find("toadstool")
+                    local is_flora = m_low:find("plant") or m_low:find("fungus") or m_low:find("bush") or m_low:find("toadstool") or m_low:find("debris") or m_low:find("block of ice")
                     if not is_flora then
-                        ally_candidate = {
-                            name = mname,
-                            threat = threat,
-                            ally = true,
-                            desc = sanitize(safe_call(m.desc, "", m))
-                        }
+                        local is_uniq = (safe_call(m.is_unique, false, m) or mname:find("^[A-Z]")) and 1 or 0
+                        table.insert(ally_list, string.format("%s(uniq:%d,threat:%d,dist:%d)", mname, is_uniq, threat, dist))
+                        local a_score = is_uniq * 100 + threat
+                        if a_score > best_ally_score then
+                            best_ally_score = a_score
+                            ally_candidate = {
+                                name = mname,
+                                threat = threat,
+                                ally = true,
+                                desc = sanitize(safe_call(m.desc, "", m))
+                            }
+                        end
                     end
                 end
+
 
             end
         end
@@ -255,10 +285,12 @@ local function scan_environment()
         max_threat = max_threat,
         total_score = total_threat_score,
         enemies = table.concat(enemy_list, "; "),
+        allies = table.concat(ally_list, "; "),
         enemy_count = #enemy_list,
         new_unique = new_unique,
         talkative_foe = talkative_foe
     }
+
 end
 
 local pending_xom_lines = {}
@@ -358,13 +390,12 @@ function ready()
         end
     end
 
-
     -- 5. Reaction / taunt from the most dangerous ordinary foe or ally
     if env.talkative_foe and (turn - last_taunt_turn) >= 16 and math.random(1, 100) <= 65 then
         last_taunt_turn = turn
         send_event("MONSTER_TAUNT", string.format(
-            "TARGET:%s|THREAT:%d|ALLY:%s|TARGET_DESC:%s",
-            env.talkative_foe.name, env.talkative_foe.threat, tostring(env.talkative_foe.ally or false), env.talkative_foe.desc or ""
+            "TARGET:%s|THREAT:%d|ALLY:%s|TARGET_DESC:%s|ENEMIES:%s|ALLIES:%s",
+            env.talkative_foe.name, env.talkative_foe.threat, tostring(env.talkative_foe.ally or false), env.talkative_foe.desc or "", env.enemies, env.allies
         ))
         return
     end
@@ -374,36 +405,38 @@ function ready()
         return
     end
 
-    -- 5.2. Periodic God whisper (for any worshipped god)
-    if god ~= "No God" and (turn - last_god_turn) >= 32 then
-        local has_notable = (hp_pct <= 0.70) or (env.enemy_count > 0) or (#speaker_logs.GOD > 0)
-        if has_notable or math.random(1, 100) <= 65 then
+    -- 5.2. Periodic God whisper (for any worshipped god; quieter in empty corridors)
+    local god_active = (hp_pct <= 0.70) or (env.enemy_count > 0) or (speaker_notable.GOD >= 2)
+    local god_cd = god_active and 32 or 80
+    if god ~= "No God" and (turn - last_god_turn) >= god_cd then
+        if god_active or math.random(1, 100) <= 35 then
             last_god_turn = turn
-            send_event("GOD_WHISPER", string.format("ENEMIES:%s", env.enemies), "GOD")
+            send_event("GOD_WHISPER", string.format("ENEMIES:%s|ALLIES:%s", env.enemies, env.allies), "GOD")
             return
         end
     end
 
-
-    -- 5.5. Hero inner monologue (active regardless of God worship)
-
-    if (turn - last_inner_turn) >= 35 and turn > 12 then
-        local has_notable_state = (hp_pct <= 0.65) or (status_str ~= "") or (env.enemy_count > 0)
-        if has_notable_state or math.random(1, 100) <= 50 then
+    -- 5.5. Hero inner monologue (active regardless of God worship; quieter when idle)
+    local inner_active = (hp_pct <= 0.65) or (status_str ~= "") or (env.enemy_count > 0) or (speaker_notable.HERO >= 2)
+    local inner_cd = inner_active and 35 or 85
+    if (turn - last_inner_turn) >= inner_cd and turn > 12 then
+        if inner_active or math.random(1, 100) <= 30 then
             last_inner_turn = turn
             send_event("INNER_THOUGHT", string.format("ENEMIES:%s", env.enemies), "HERO")
             return
         end
     end
 
-    -- 6. Proactive AI Spectator
-    if (turn - last_spectator_turn) >= 28 and turn > 8 then
+    -- 6. Proactive AI Spectator (quieter when exploring empty halls with no events)
+    local spec_active = (hp_pct <= 0.70) or (env.enemy_count > 0) or (speaker_notable.SPECTATOR >= 2)
+    local spec_cd = spec_active and 28 or 70
+    if (turn - last_spectator_turn) >= spec_cd and turn > 8 then
         local px, py = safe_call(you.pos, 0)
         local pos_sig = string.format("%s:%s,%s", cur_loc, tostring(px), tostring(py))
-        if pos_sig ~= last_spec_loc or env.enemy_count > 0 or #speaker_logs.SPECTATOR > 0 then
+        if pos_sig ~= last_spec_loc or env.enemy_count > 0 or speaker_notable.SPECTATOR >= 2 then
             last_spec_loc = pos_sig
             last_spectator_turn = turn
-            send_event("SPECTATOR_TICK", string.format("ENEMIES:%s", env.enemies), "SPECTATOR")
+            send_event("SPECTATOR_TICK", string.format("ENEMIES:%s|ALLIES:%s", env.enemies, env.allies), "SPECTATOR")
             return
         end
     end
@@ -422,8 +455,8 @@ function c_message(text, channel)
     elseif channel ~= "prompt" and channel ~= "tutorial" and channel ~= "diagnostic" and channel ~= "sound" then
         -- Detect named unrandart artefacts spotted on the ground (with 15-turn anti-spam cooldown for Dungeon Sprint)
         local unrand_name = clean:match("(the [%+%-%d]+ [A-Z][%w%s'%-]+)") or clean:match("(the [A-Z][%w'%-]+ of [A-Z][%w%s'%-]+)")
-        local is_equip_msg = clean:find("wielding") or clean:find("putting on") or clean:find("removing") or clean:find("^[a-zA-Z] %- ")
-        if unrand_name and not is_equip_msg and not seen_unrands[unrand_name] then
+        local is_skip_msg = clean:find("^Welcome ") or clean:find("^Entering ") or clean:find("^You enter ") or clean:find("of the ") or clean:find("black torch") or clean:find("stricken with") or clean:find("Dungeon Crawl Stone Soup") or clean:find("wield") or clean:find("putting on") or clean:find("removing") or clean:find("^[a-zA-Z] %- ")
+        if unrand_name and not is_skip_msg and not seen_unrands[unrand_name] then
             seen_unrands[unrand_name] = true
             local cur_turn = safe_call(you.turns, 0)
             if (cur_turn - last_unrand_turn) >= 15 then
@@ -441,12 +474,16 @@ function c_message(text, channel)
         local is_floor_item = (clean:find("^an? ") or clean:find("^the ") or clean:find("^%d+ ")) and not clean:find("^[a-zA-Z] %- ")
         local is_noise = is_floor_item or clean:find("^You swap places with") or clean:find("^Items? here:") or clean:find("^There are no items here") or clean:find("^Unknown command") or clean:find("^Press or > to pray") or clean:find("^Found ") or clean:find("^Welcome back") or clean:find("^Press %? for") or clean:find("^Move the cursor") or clean:find("^Returning to the game") or clean:find("^Done exploring") or clean:find("^Partly explored") or clean:find("^You see here") or clean:find("^Things that are here") or clean:find("^There is an open door") or clean:find("^There is a closed door") or clean:find("^There are monsters nearby") or clean:find("^the floor%.?$") or clean:find("misses you") or clean:find("miss the") or clean:find("misses the") or clean:find("but do no damage")
         if not is_noise and #clean >= 6 then
+            local notable = is_notable_msg(clean)
             for _, key in ipairs({"SPECTATOR", "GOD", "HERO"}) do
                 local buf = speaker_logs[key]
                 if buf[#buf] ~= clean then
                     table.insert(buf, clean)
                     if #buf > 50 then
                         table.remove(buf, 1)
+                    end
+                    if notable then
+                        speaker_notable[key] = (speaker_notable[key] or 0) + 1
                     end
                 end
             end

@@ -6,6 +6,7 @@ import time
 import random
 import subprocess
 import threading
+import concurrent.futures
 import urllib.request
 import urllib.error
 from collections import deque
@@ -123,7 +124,7 @@ DEFAULT_CONFIG = {
     "monster_chance": 45,
     "advisor_mode": "emergency",
     "spectator_enabled": True,
-    "tts_roles": ["SPECTATOR", "GOD", "ADVISOR"],  # SPECTATOR, GOD, ADVISOR, ENEMY, HERO
+    "tts_roles": ["SPECTATOR", "GOD", "ADVISOR"],  # SPECTATOR, GOD, ADVISOR, ENEMY, HERO, ALLY
     "tts_url": "http://localhost:4315/v1/tts/speak",
     "spectator_persona": "an experienced, witty dungeon crawler watching the run like a live broadcast—observant, dryly humorous, never annoying",
     "debug_mode": False,
@@ -243,7 +244,7 @@ def setup_config() -> dict:
         model_txt = cfg["model"] if cfg["model"] else "auto"
         exe_label = os.path.basename(resolve_game_exe(cfg))
 
-        print("\n=== AI Dungeon Whispers v0.4.0 (DCSS Bridge) ===")
+        print("\n=== AI Dungeon Whispers v0.4.1 (DCSS Bridge) ===")
         print(f"  [1] Language & Style       ({cfg['language']} | Style: {style_txt})")
         print(f"  [2] Whispers & Monsters    (God: {cfg['god_chance']}% | Inner: {cfg['inner_voice_chance']}% | Monsters: {'On' if cfg['monster_taunts'] else 'Off'} {cfg['monster_chance']}%)")
         t_roles = cfg.get("tts_roles", ["SPECTATOR", "GOD", "ADVISOR"] if "tts_roles" not in cfg else [])
@@ -290,7 +291,7 @@ def setup_config() -> dict:
                 elif sp_in == "4":
                     cfg["spectator_persona"] = ask_str("Custom Spectator persona", cfg["spectator_persona"])
 
-            roles_order = [("1", "SPECTATOR", "Spectator"), ("2", "GOD", "God"), ("3", "ADVISOR", "Advisor"), ("4", "ENEMY", "Enemies"), ("5", "HERO", "Inner Voice")]
+            roles_order = [("1", "SPECTATOR", "Spectator"), ("2", "GOD", "God"), ("3", "ADVISOR", "Advisor"), ("4", "ENEMY", "Enemies"), ("5", "HERO", "Inner Voice"), ("6", "ALLY", "Allies")]
             cur_set = set(cfg.get("tts_roles", ["SPECTATOR", "GOD", "ADVISOR"]))
             while True:
                 status_str = " | ".join(f"[{k}] {lbl}: {'ON' if code in cur_set else 'off'}" for k, code, lbl in roles_order)
@@ -310,7 +311,7 @@ def setup_config() -> dict:
                                     cur_set.add(code)
             cfg["tts_roles"] = [code for _, code, _ in roles_order if code in cur_set]
             if cfg["tts_roles"]:
-                cfg["tts_url"] = ask_str("TTS API URL (Player2 /v1/tts/speak or OpenAI-compatible /v1/audio/speech)", cfg.get("tts_url", "http://localhost:4315/v1/tts/speak"))
+                cfg["tts_url"] = ask_str("TTS API URL (Player2 /v1/tts/speak, OpenAI /v1/audio/speech, or local /speak)", cfg.get("tts_url", "http://localhost:4315/v1/tts/speak"))
             save_json(CONFIG_FILE, cfg)
         elif choice == "4":
             print("DCSS Edition: [1] Tiles (crawl-tiles.exe)  [2] Console (crawl-console.exe)  [3] Custom path")
@@ -354,7 +355,10 @@ pool_db = load_json(POOL_FILE, {})
 
 def clean_line(text: str) -> str:
     text = re.sub(r"\[(?:Note|OOC):.*?\]", "", text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"(?:^|\n)\s*#+\s*[^\n]+", "", text)
+    text = re.sub(r"\s*---+\s*", " ", text)
     return text.replace('"', "'").replace("\\", "/").replace("|", "/").replace("*", "").replace("\n", " ").strip()
+
 
 
 REPLY_TARGETS = [
@@ -374,8 +378,9 @@ overlay_queue = deque()
 latest_context = {
     "NAME": "Adventurer", "RACE": "Human", "CLASS": "Wanderer", "XL": "1",
     "GOD": "No God", "PIETY": "0", "HP": "?/?", "MP": "?/?", "LOC": "D:1",
-    "STATUS": "", "ENEMIES": "", "INV": "unknown", "SPELLS": "none", "SKILLS": "novice", "LOG_HIST": "none"
+    "STATUS": "", "ENEMIES": "", "ALLIES": "", "INV": "unknown", "SPELLS": "none", "SKILLS": "novice", "LOG_HIST": "none"
 }
+
 
 
 
@@ -506,10 +511,12 @@ def start_overlay_ui():
     roles_map = {
         "God": "GOD",
         "Enemy": "ENEMY",
+        "Ally": "ALLY",
         "Advisor": "ADVISOR",
         "Spectator": "SPECTATOR",
         "Self": "SELF",
     }
+
     role_var = tk.StringVar(value="Advisor")
     role_menu = tk.OptionMenu(input_bar, role_var, *roles_map.keys())
     role_menu.config(
@@ -567,30 +574,35 @@ def start_overlay_ui():
                 enqueue_lua_reply(999999, "lightcyan", "System", "You follow no god right now.")
                 focus_dcss_window()
                 return
-        elif r_code == "ENEMY":
-            raw_en = latest_context.get("ENEMIES", "")
-            if not raw_en:
-                enqueue_lua_reply(999999, "lightcyan", "System", "No enemy in sight.")
+        elif r_code in ("ENEMY", "ALLY"):
+            raw_list = latest_context.get("ENEMIES" if r_code == "ENEMY" else "ALLIES", "")
+            if not raw_list:
+                enqueue_lua_reply(999999, "lightcyan", "System", "No enemy in sight." if r_code == "ENEMY" else "No ally in sight.")
                 focus_dcss_window()
                 return
+            msg_low = msg_txt.lower()
             best_name = ""
-            best_key = (-1, 999)
-            for item in raw_en.split(";"):
+            best_key = (-1, -1, -999)
+            for item in raw_list.split(";"):
                 item = item.strip()
                 if not item:
                     continue
-                m = re.match(r"^(.*?)\(threat:(\d+),dist:(\d+)\)", item)
-                if m:
-                    en_name = m.group(1).strip()
-                    thr = int(m.group(2))
-                    dst = int(m.group(3))
-                    key = (thr, -dst)
-                    if key > best_key:
-                        best_key = key
-                        best_name = en_name
-                elif not best_name:
-                    best_name = item.split("(")[0].strip()
-            t_name = best_name or raw_en.split("(")[0].strip()
+                m_ally = re.match(r"^(.*?)\(uniq:(\d+),threat:(\d+),dist:(\d+)\)", item)
+                m_foe = re.match(r"^(.*?)\(threat:(\d+),dist:(\d+)\)", item)
+                if m_ally:
+                    c_name, uniq, thr, dst = m_ally.group(1).strip(), int(m_ally.group(2)), int(m_ally.group(3)), int(m_ally.group(4))
+                elif m_foe:
+                    c_name, uniq, thr, dst = m_foe.group(1).strip(), 0, int(m_foe.group(2)), int(m_foe.group(3))
+                else:
+                    c_name, uniq, thr, dst = item.split("(")[0].strip(), 0, 1, 5
+                # Check if player explicitly addressed this entity by name (or word >= 4 chars) in their message
+                name_tokens = [w for w in re.split(r"[^a-zA-Zа-яА-Я0-9]+", c_name.lower()) if len(w) >= 4 and w not in ("zombie", "spectral", "wight", "wraith")]
+                mentioned = 1 if (c_name.lower() in msg_low or any(tok in msg_low for tok in name_tokens)) else 0
+                key = (mentioned, uniq * 10 + thr, -dst)
+                if key > best_key:
+                    best_key = key
+                    best_name = c_name
+            t_name = best_name or raw_list.split("(")[0].strip()
         elif r_code == "ADVISOR":
             t_name = "Tactical Advisor"
         elif r_code == "SPECTATOR":
@@ -839,9 +851,13 @@ def _resolve_p2_voice(tts_url: str, role_kind: str, speaker_name: str = "") -> s
         is_goddess = any(g in s_low for g in FEMALE_GODS)
         pool = (fem[1:] or fem) if is_goddess else (male or all_ids)
         return pool[sum(ord(c) for c in s_low) % len(pool)]
+    if role_kind == "ALLY":
+        pool = (fem[2:] or male[2:] or male or all_ids)
+        return pool[sum(ord(c) for c in s_low) % len(pool)]
     # ENEMY / unique bosses
     pool = male[1:] or male or all_ids
     return pool[sum(ord(c) for c in s_low) % len(pool)]
+
 
 
 
@@ -858,6 +874,7 @@ def _tts_worker():
         try:
             tts_url = config.get("tts_url", "http://localhost:4315/v1/tts/speak").strip()
             is_p2 = ("4315" in tts_url.lower()) or ("/v1/tts/speak" in tts_url.lower())
+            is_custom_speak = (not is_p2) and tts_url.lower().rstrip("/").endswith("/speak")
             headers = {"Content-Type": "application/json"}
             if is_p2:
                 headers["player2-game-key"] = PLAYER2_GAME_KEY
@@ -865,10 +882,15 @@ def _tts_worker():
                 vid = _resolve_p2_voice(tts_url, role_kind, speaker_name)
                 if vid:
                     payload["voice_ids"] = [vid]
+            elif is_custom_speak:
+                payload = {
+                    "text": text,
+                    "voice": role_kind.lower(),
+                }
             else:
                 if config.get("api_key"):
                     headers["Authorization"] = f"Bearer {config['api_key']}"
-                oai_voices = {"SPECTATOR": "af_bella", "ADVISOR": "af_sarah", "GOD": "am_onyx", "ENEMY": "am_michael", "HERO": "am_adam"}
+                oai_voices = {"SPECTATOR": "af_bella", "ADVISOR": "af_sarah", "GOD": "am_onyx", "ENEMY": "am_michael", "HERO": "am_adam", "ALLY": "af_nicole"}
                 payload = {
                     "model": "tts-1",
                     "input": text,
@@ -883,7 +905,7 @@ def _tts_worker():
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=20) as resp:
+                with urllib.request.urlopen(req, timeout=90) as resp:
                     audio_bytes = resp.read()
             except urllib.error.HTTPError as he:
                 if not is_p2 and he.code in (400, 422):
@@ -893,7 +915,7 @@ def _tts_worker():
                         headers=headers,
                         method="POST",
                     )
-                    with urllib.request.urlopen(fallback_req, timeout=20) as resp:
+                    with urllib.request.urlopen(fallback_req, timeout=90) as resp:
                         audio_bytes = resp.read()
                 else:
                     raise
@@ -1175,7 +1197,7 @@ def parse_req(line: str) -> dict:
 
 
 def process_event(info: dict):
-    for k in ("NAME", "RACE", "CLASS", "XL", "GOD", "PIETY", "HP", "MP", "LOC", "STATUS", "ENEMIES", "INV", "SPELLS", "SKILLS", "LOG_HIST"):
+    for k in ("NAME", "RACE", "CLASS", "XL", "GOD", "PIETY", "HP", "MP", "LOC", "STATUS", "ENEMIES", "ALLIES", "INV", "SPELLS", "SKILLS", "LOG_HIST"):
         if k in info:
             latest_context[k] = info[k]
     if info.get("EVENT") == "ENTER_FLOOR":
@@ -1279,14 +1301,50 @@ def process_event(info: dict):
                     f"Reply directly to {name} in second person ('you') in {lang} (1-2 sentences, 12-26 words; if non-sapient beast/undead, describe its physical reaction toward {name} in third person).{style}"
                 )
                 usr_p = f"{name} ({race} {cls}) says to you: '{p_msg}'. Your direct reply to {name}:"
+            elif role == "ALLY":
+                speaker = target
+                color = "lightcyan"
+                full_desc = load_monster_lore(target) or t_desc
+                desc_hint = f" Official lore/description: {full_desc}." if full_desc else ""
+                undead_note = (
+                    f" Note: {target} is an undead thrall or enslaved soul bound to {name}'s will under {god}—reply in an eerie, grim, bound-to-death tone."
+                    if god in ("Yredelemnul", "Kikubaaqudgha") or any(w in target.lower() for w in ("spectral", "zombie", "skeleton", "simulacrum", "wight", "wraith")) else ""
+                )
+                sys_p = (
+                    f"You are {target}, an allied companion, apostle, or bound thrall fighting alongside {name} ({race} {cls}, God: {god}) in Dungeon Crawl Stone Soup.{desc_hint} "
+                    f"{name} speaks directly to you. Reply in second person ('you') in {lang} (1-2 sentences, 12-26 words; if non-sapient beast or mindless zombie, describe its physical reaction toward {name} in third person).{undead_note}{style}"
+                )
+                usr_p = f"{name} ({race} {cls}) says to you: '{p_msg}'.{log_snippet} Your reply to {name}:"
             elif role == "ADVISOR":
                 speaker = "Advisor"
                 color = "lightgreen"
+                allies = info.get("ALLIES", "")
+                lore_notes = []
+                seen_lore_mobs = set()
+                msg_low = p_msg.lower()
+                for blob_str in (enemies, allies):
+                    for part in blob_str.split(";"):
+                        clean_m = part.strip().split("(")[0].strip()
+                        if not clean_m or clean_m.lower() in seen_lore_mobs:
+                            continue
+                        is_uniq_mob = ("uniq:1" in part) or bool(re.match(r"^[A-Z]", clean_m))
+                        base_mob = re.sub(r"\s+the\s+bound\s+.*$", "", clean_m, flags=re.IGNORECASE).strip()
+                        mentioned = any(w in msg_low for w in base_mob.lower().split() if len(w) >= 4)
+                        if is_uniq_mob or mentioned:
+                            m_desc = load_monster_lore(base_mob)
+                            if m_desc:
+                                seen_lore_mobs.add(clean_m.lower())
+                                lore_notes.append(f"{base_mob}: {m_desc}")
+                                if len(lore_notes) >= 3:
+                                    break
+                    if len(lore_notes) >= 3:
+                        break
+                lore_block = (" | Entity lore: " + " ; ".join(lore_notes)) if lore_notes else ""
                 sys_p = (
                     f"You are a sharp tactical Dungeon Crawl Stone Soup veteran advising {name} ({race} {cls}, XL {xl}, God: {god}, HP {hp} (current/max), MP {mp} (current/max, full if equal), Status: {status or 'normal'}) at {loc}. "
-                    f"Answer the player's question directly and thoroughly in {lang} (up to 4-6 concise sentences, max 110 words) referencing their actual consumables, memorised spells, unlearned library spells, and skills. Note: skills (Fighting, Dodging, Spellcasting, etc.) are passive—never tell the player to 'activate' or 'use' a skill.{style}"
+                    f"Answer the player's question directly and thoroughly in {lang} (up to 4-6 concise sentences, max 110 words) referencing their actual consumables, memorised spells, unlearned library spells, skills, and provided entity lore—never invent abilities not supported by DCSS mechanics.{style}"
                 )
-                usr_p = f"Question: '{p_msg}' | Enemies: {enemies or 'none'} | Consumables: {inv} | Spells: {spells} | Top skills: {skills}. Tactical advice:"
+                usr_p = f"Question: '{p_msg}' | Enemies: {enemies or 'none'} | Allies: {allies or 'none'}{lore_block} | Consumables: {inv} | Spells: {spells} | Top skills: {skills}. Tactical advice:"
             elif role == "SPECTATOR":
                 speaker = "Spectator"
                 color = "lightmagenta"
@@ -1348,7 +1406,7 @@ def process_event(info: dict):
                 f"You are {target}, a named Unique boss in Dungeon Crawl Stone Soup. "
                 f"In-game description: {t_desc or 'a notorious denizen of the dungeon'}. "
                 f"You just spotted {name} ({race} {cls}, XL {xl}, worshipper of {god}) entering your sight in {loc}. "
-                f"Deliver a memorable, in-character taunt or threat in {lang} (1-2 sentences, 15-30 words; if non-sapient monster, write a vivid third-person menacing action).{style}{avoid}"
+                f"Deliver a memorable, in-character taunt or threat in {lang} (1-2 sentences, 15-30 words; if non-sapient monster, write a vivid third-person menacing action).{style}"
             )
             usr_p = f"{target} spots {name} in {loc}. Opening line:"
             reply = call_llm(sys_p, usr_p, max_tokens=220, temp=0.92)
@@ -1371,7 +1429,7 @@ def process_event(info: dict):
                 color = "yellow"
                 sys_p = (
                     f"You are {god} in Dungeon Crawl Stone Soup.{lore_hint} "
-                    f"Speak to your follower {name} ({race} {cls}, piety {piety}/6) in {lang} (1-2 sentences, 12-26 words) reacting to: {detail}.{style}{avoid}"
+                    f"Speak to your follower {name} ({race} {cls}, piety {piety}/6) in {lang} (1-2 sentences, 12-26 words) reacting to: {detail}.{style}"
                 )
                 usr_p = f"Location: {loc}, HP: {hp}, Event: {detail}. Divine whisper:"
                 reply = call_llm(sys_p, usr_p, max_tokens=200, temp=0.88)
@@ -1496,6 +1554,8 @@ def process_event(info: dict):
             if god == "No God" or random.randint(1, 100) > config.get("god_chance", 75):
                 return
             enemies = info.get("ENEMIES", "none")
+            allies = info.get("ALLIES", "")
+            allies_snippet = f", Allies: {allies}" if allies else ""
             log_snippet = (f" Recent events: {log_hist}." if log_hist != "none" else "") + unrand_hint
             g_lore = "" if ctx_lvl == "lite" else load_god_lore(god)
             lore_hint = f" Official lore: {g_lore}" if g_lore else ""
@@ -1507,10 +1567,11 @@ def process_event(info: dict):
             color = "yellow"
             sys_p = (
                 f"You are {god} in Dungeon Crawl Stone Soup.{lore_hint} "
-                f"Speak briefly to your follower {name} ({race} {cls}, XL {xl}, piety {piety}/6{xom_note}, HP {hp}) at {loc} in {lang} (1-2 sentences, 12-25 words), reacting to their battle, zombies, or recent deeds.{style}{avoid}"
+                f"Speak briefly to your follower {name} ({race} {cls}, XL {xl}, piety {piety}/6{xom_note}, HP {hp}) at {loc} in {lang} (1-2 sentences, 12-25 words), reacting to their current situation, allies, or recent deeds with varied phrasing.{style}"
             )
-            usr_p = f"Location: {loc}, HP: {hp}, Status: {status or 'normal'}, Enemies: {enemies or 'none'}.{log_snippet} Divine whisper:"
+            usr_p = f"Location: {loc}, HP: {hp}, Status: {status or 'normal'}, Enemies: {enemies or 'none'}{allies_snippet}.{log_snippet} Divine whisper:"
             reply = call_llm(sys_p, usr_p, max_tokens=190, temp=0.90)
+
 
         elif event == "INNER_THOUGHT":
             if random.randint(1, 100) > config.get("inner_voice_chance", 50):
@@ -1536,18 +1597,23 @@ def process_event(info: dict):
             color = "lightmagenta"
             sys_p = (
                 f"You are {config['spectator_persona']}. "
-                f"Comment briefly in {lang} (1-2 sentences, max 26 words) on the current state of this Dungeon Crawl Stone Soup run (reacting to notable recent events if relevant).{style}{avoid}"
+                f"Comment briefly in {lang} (1-2 sentences, max 26 words) on a specific detail from the current state or recent events of this Dungeon Crawl Stone Soup run, varying your sentence openings and rhythm.{style}{avoid}"
             )
             usr_p = f"Hero: {name} ({race} {cls}, XL {xl}, God: {god} piety {piety}/6, HP {hp} (current/max), MP {mp} (current/max, full if equal)) at {loc}.{log_snippet} Enemies visible: {enemies or 'none'}. Spectator comment:"
             reply = call_llm(sys_p, usr_p, max_tokens=200, temp=0.92)
-
 
         if reply:
             recent_lines.append(reply)
             print(f"[{event} #{req_id}] {speaker}: {reply}")
             enqueue_lua_reply(req_id, color, speaker, reply)
-            rk = "SPECTATOR" if speaker == "Spectator" else ("ADVISOR" if speaker == "Advisor" else ("GOD" if color == "yellow" else ("ENEMY" if color == "lightred" else "HERO")))
-            speak_tts(rk, reply, speaker)
+            is_ally_reply = (info.get("CHAT_ROLE") == "ALLY") or (event == "MONSTER_TAUNT" and info.get("ALLY") == "true")
+            rk = "SPECTATOR" if speaker == "Spectator" else ("ADVISOR" if speaker == "Advisor" else ("GOD" if color == "yellow" else ("ENEMY" if color == "lightred" else ("ALLY" if is_ally_reply else "HERO"))))
+            s_low = speaker.lower()
+            is_mindless_ally = is_ally_reply and info.get("CHAT_ROLE") != "ALLY" and any(
+                w in s_low for w in ("zombie", "skeleton", "simulacrum", "spectral ", "tentacle", "prism", "vortex", "battlesphere", "ball lightning")
+            )
+            if not is_mindless_ally:
+                speak_tts(rk, reply, speaker)
     finally:
         if is_priority:
             live_busy.clear()
@@ -1598,9 +1664,20 @@ def read_win_console_lines() -> list[str]:
     return ["".join(lines)]
 
 
-def handle_stream_blob(blob: str, seen_ids: set):
-    
+_llm_executor = None
+_llm_executor_is_local = None
+_pending_routine_futures = []
+_ROUTINE_EVENTS = {"SPECTATOR_TICK", "GOD_WHISPER", "INNER_THOUGHT", "MONSTER_TAUNT"}
 
+
+def handle_stream_blob(blob: str, seen_ids: set):
+
+    global _llm_executor, _llm_executor_is_local, _pending_routine_futures
+    url_low = config.get("llm_url", "").lower()
+    is_local = ("localhost" in url_low) or ("127.0.0.1" in url_low)
+    if _llm_executor is None or _llm_executor_is_local != is_local:
+        _llm_executor_is_local = is_local
+        _llm_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1 if is_local else 2)
 
     for match in re.finditer(r"AI_REQ\|(.*?)\|END", blob):
         req_part = "AI_REQ|" + match.group(1)
@@ -1608,8 +1685,19 @@ def handle_stream_blob(blob: str, seen_ids: set):
         req_id = info.get("ID", "")
         if req_id and req_id not in seen_ids:
             seen_ids.add(req_id)
-            print(f"[Bridge RX] Captured ID:{req_id} ({info.get('EVENT')} | Role:{info.get('CHAT_ROLE', '-')})")
-            threading.Thread(target=process_event, args=(info,), daemon=True).start()
+            if len(seen_ids) > 500:
+                seen_ids.clear()
+            ev_type = info.get("EVENT", "")
+            print(f"[Bridge RX] Captured ID:{req_id} ({ev_type} | Role:{info.get('CHAT_ROLE', '-')})")
+            if is_local:
+                _pending_routine_futures = [f for f in _pending_routine_futures if not f.done()]
+                for old_f in _pending_routine_futures:
+                    old_f.cancel()
+                _pending_routine_futures.clear()
+            fut = _llm_executor.submit(process_event, info)
+            if is_local and ev_type in _ROUTINE_EVENTS:
+                _pending_routine_futures.append(fut)
+
 
 
 def main():
