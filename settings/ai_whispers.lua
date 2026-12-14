@@ -10,6 +10,8 @@ local last_spec_loc = ""
 local seen_uniques = {}
 local seen_unrands = {}
 local last_unrand_turn = -20
+local last_mut_turn = -10
+local last_temp_muts = 0
 local last_taunt_turn = -30
 local last_inner_turn = -25
 local last_god_turn = -35
@@ -95,34 +97,7 @@ local function get_god_name()
 end
 
 local session_salt = (os and type(os.time) == "function" and (os.time() % 100000)) or math.random(10000, 99999)
-
-local function send_event(ev_type, extra, log_role, skip_log)
-    last_req_id = last_req_id + 1
-    local unique_id = session_salt * 1000 + last_req_id
-    local god = get_god_name()
-    local piety = safe_call(you.piety_rank, 0)
-    local race = safe_call(you.race, "Human")
-    local cls = safe_call(you.class, "Wanderer")
-    local name = safe_call(you.name, "Adventurer")
-    local xl = safe_call(you.xl, 1)
-    local hp, mhp = you.hp()
-    local mp, mmp = you.mp()
-    local branch = safe_call(you.branch, "Dungeon")
-    local depth = safe_call(you.depth, 1)
-    local status = sanitize(safe_call(you.status, ""))
-
-    local log_hist = skip_log and "none" or (log_role and consume_speaker_log(log_role) or peek_all_logs())
-    local msg = string.format(
-        "AI_REQ|ID:%d|EVENT:%s|NAME:%s|RACE:%s|CLASS:%s|XL:%d|GOD:%s|PIETY:%d|HP:%d/%d|MP:%d/%d|LOC:%s:%d|STATUS:%s|LOG_HIST:%s|%s|END",
-        unique_id, ev_type, sanitize(name), sanitize(race), sanitize(cls), xl,
-        sanitize(god), piety, hp, mhp, mp, mmp, sanitize(branch), depth, status, log_hist, extra or ""
-    )
-
-
-
-    print(msg)
-    last_talk_turn = safe_call(you.turns, 0)
-end
+local sent_boot_gear = false
 
 local function get_inventory_summary()
     local inv = {}
@@ -140,7 +115,6 @@ local function get_inventory_summary()
     if #inv == 0 then return "no consumables" end
     return table.concat(inv, ", ")
 end
-
 
 local function get_spells_and_skills()
     local sp_list = {}
@@ -181,7 +155,6 @@ local function get_spells_and_skills()
         end
     end
 
-
     local mem_str = (#sp_list > 0) and table.concat(sp_list, ", ") or "none"
     local lib_str = (#lib_list > 0) and table.concat(lib_list, ", ") or "none"
     local spells_str = string.format("Memorised: [%s] | Library (unlearned): [%s]", mem_str, lib_str)
@@ -207,6 +180,38 @@ local function get_spells_and_skills()
     end
     local skills_str = (#sk_out > 0) and table.concat(sk_out, ", ") or "novice"
     return spells_str, skills_str
+end
+
+local function send_event(ev_type, extra, log_role, skip_log)
+    last_req_id = last_req_id + 1
+    local unique_id = session_salt * 1000 + last_req_id
+    local god = get_god_name()
+    local piety = safe_call(you.piety_rank, 0)
+    local race = safe_call(you.race, "Human")
+    local cls = safe_call(you.class, "Wanderer")
+    local name = safe_call(you.name, "Adventurer")
+    local xl = safe_call(you.xl, 1)
+    local hp, mhp = you.hp()
+    local mp, mmp = you.mp()
+    local branch = safe_call(you.branch, "Dungeon")
+    local depth = safe_call(you.depth, 1)
+    local status = sanitize(safe_call(you.status, ""))
+
+    local boot_extra = ""
+    if not sent_boot_gear then
+        sent_boot_gear = true
+        local sp_s, sk_s = get_spells_and_skills()
+        boot_extra = string.format("|INV:%s|SPELLS:%s|SKILLS:%s", get_inventory_summary(), sp_s, sk_s)
+    end
+    local log_hist = skip_log and "none" or (log_role and consume_speaker_log(log_role) or peek_all_logs())
+    local msg = string.format(
+        "AI_REQ|ID:%d|EVENT:%s|NAME:%s|RACE:%s|CLASS:%s|XL:%d|GOD:%s|PIETY:%d|HP:%d/%d|MP:%d/%d|LOC:%s:%d|STATUS:%s|LOG_HIST:%s|%s%s|END",
+        unique_id, ev_type, sanitize(name), sanitize(race), sanitize(cls), xl,
+        sanitize(god), piety, hp, mhp, mp, mmp, sanitize(branch), depth, status, log_hist, extra or "", boot_extra
+    )
+
+    print(msg)
+    last_talk_turn = safe_call(you.turns, 0)
 end
 
 local function scan_environment()
@@ -451,8 +456,32 @@ function c_message(text, channel)
     elseif xom_active_this_turn and #pending_xom_lines < 4 then
         table.insert(pending_xom_lines, clean)
     elseif channel == "mutation" then
-        send_event("MUTATION", "LOG:" .. clean)
+        local cur_turn = safe_call(you.turns, 0)
+        local cur_temp = safe_call(you.temp_mutations, 0)
+        local is_temp = (cur_temp > last_temp_muts)
+        local is_fade = (cur_temp < last_temp_muts)
+        last_temp_muts = cur_temp
+        if is_fade then
+            return
+        end
+        if is_temp then
+            if (cur_turn - last_mut_turn) >= 4 then
+                last_mut_turn = cur_turn
+                send_event("MUTATION", "KIND:temporary|LOG:" .. clean)
+            end
+        else
+            send_event("MUTATION", "KIND:permanent|LOG:" .. clean)
+        end
+    elseif clean:find("^You die") then
+        send_event("PLAYER_DEATH", "LOG:" .. clean)
+    elseif clean:find("^You have escaped") then
+        if safe_call(you.have_orb, false) then
+            send_event("PLAYER_WIN", "LOG:" .. clean)
+        else
+            send_event("PLAYER_FLEE", "LOG:" .. clean)
+        end
     elseif channel ~= "prompt" and channel ~= "tutorial" and channel ~= "diagnostic" and channel ~= "sound" then
+
         -- Detect named unrandart artefacts spotted on the ground (with 15-turn anti-spam cooldown for Dungeon Sprint)
         local unrand_name = clean:match("(the [%+%-%d]+ [A-Z][%w%s'%-]+)") or clean:match("(the [A-Z][%w'%-]+ of [A-Z][%w%s'%-]+)")
         local is_skip_msg = clean:find("^Welcome ") or clean:find("^Entering ") or clean:find("^You enter ") or clean:find("of the ") or clean:find("black torch") or clean:find("stricken with") or clean:find("Dungeon Crawl Stone Soup") or clean:find("wield") or clean:find("putting on") or clean:find("removing") or clean:find("^[a-zA-Z] %- ")

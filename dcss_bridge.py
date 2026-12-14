@@ -114,6 +114,7 @@ DEFAULT_CONFIG = {
     "model": "",
     "api_key": "",
     "max_tokens": 1500,
+    "reasoning_enabled": False,
     "language": "English",
     "generation_mode": "hybrid",
     "context_level": "balanced",  # lite | balanced | full
@@ -250,7 +251,8 @@ def setup_config() -> dict:
         t_roles = cfg.get("tts_roles", ["SPECTATOR", "GOD", "ADVISOR"] if "tts_roles" not in cfg else [])
         tts_lbl = f" | TTS: {','.join(r.capitalize() for r in t_roles)}" if t_roles else " | TTS: Off"
         print(f"  [3] Advisor & Spectator    (Advisor: {cfg['advisor_mode']} | Spectator: {'On' if cfg['spectator_enabled'] else 'Off'}{tts_lbl})")
-        print(f"  [4] LLM & Game Edition     (Edition: {cfg['game_edition']} [{exe_label}] | Mode: {cfg['generation_mode']} | Ctx: {cfg.get('context_level', 'balanced')} | Model: {model_txt} | MaxTok: {cfg['max_tokens']} | Key: {mask_key(cfg['api_key'])})")
+        think_lbl = "On" if cfg.get("reasoning_enabled", False) else "Off"
+        print(f"  [4] LLM & Game Edition     (Edition: {cfg['game_edition']} [{exe_label}] | Mode: {cfg['generation_mode']} | Ctx: {cfg.get('context_level', 'balanced')} | Model: {model_txt} | Think: {think_lbl} | MaxTok: {cfg['max_tokens']} | Key: {mask_key(cfg['api_key'])})")
         print("-" * 76)
         print(f"  [D] Reset defaults | [C] Clear personas ({p_cnt}) | [S] Clear pool ({pool_cnt} lines)")
         choice = input("Select [1-4], [D/C/S], or press [Enter] to Save & Launch DCSS: ").strip().lower()
@@ -331,6 +333,7 @@ def setup_config() -> dict:
             cfg["llm_url"] = ask_str("LLM API URL", cfg["llm_url"])
             cfg["model"] = ask_str("Model name (optional for LM Studio)", cfg["model"])
             cfg["api_key"] = ask_str("API Key (empty for local)", cfg["api_key"], display_override=mask_key(cfg["api_key"]))
+            cfg["reasoning_enabled"] = ask_bool("Enable model thinking / reasoning (slower, deeper)?", cfg.get("reasoning_enabled", False))
             cfg["max_tokens"] = ask_int("Max tokens ceiling (150-4000)", cfg["max_tokens"], min_val=150, max_val=4000)
             cfg["debug_mode"] = ask_bool("Enable verbose debug logs?", cfg["debug_mode"])
             save_json(CONFIG_FILE, cfg)
@@ -352,14 +355,14 @@ config = setup_config()
 personas = load_json(PERSONAS_FILE, {})
 pool_db = load_json(POOL_FILE, {})
 
-
 def clean_line(text: str) -> str:
+    text = re.sub(r"<\|channel>thought.*?<channel\|>", "", text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<thought>.*?</thought>", "", text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.IGNORECASE | re.DOTALL)
     text = re.sub(r"\[(?:Note|OOC):.*?\]", "", text, flags=re.IGNORECASE | re.DOTALL)
     text = re.sub(r"(?:^|\n)\s*#+\s*[^\n]+", "", text)
     text = re.sub(r"\s*---+\s*", " ", text)
     return text.replace('"', "'").replace("\\", "/").replace("|", "/").replace("*", "").replace("\n", " ").strip()
-
-
 
 REPLY_TARGETS = [
     os.path.join(BASE_DIR, "dat", "clua", "dcss_reply.lua"),
@@ -947,7 +950,7 @@ def speak_tts(role_kind: str, text: str, speaker_name: str = ""):
             threading.Thread(target=_tts_worker, daemon=True).start()
 
 
-def call_llm(system_prompt: str, user_prompt: str, max_tokens: int = 250, temp: float = 0.88) -> str:
+def call_llm(system_prompt: str, user_prompt: str, max_tokens: int = 250, temp: float = 0.88, allow_thinking: bool = False) -> str:
     payload = {
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -960,8 +963,12 @@ def call_llm(system_prompt: str, user_prompt: str, max_tokens: int = 250, temp: 
         payload["model"] = config["model"]
 
     url_lower = config["llm_url"].lower()
-    if "localhost" in url_lower or "127.0.0.1" in url_lower:
-        payload["reasoning_effort"] = "none"
+    use_think = bool(config.get("reasoning_enabled", False) and allow_thinking)
+    if use_think:
+        payload["reasoning_effort"] = "medium"
+    else:
+        if "localhost" in url_lower or "127.0.0.1" in url_lower:
+            payload["reasoning_effort"] = "none"
 
     headers = {"Content-Type": "application/json"}
     if "4315" in url_lower or "player2" in url_lower:
@@ -977,7 +984,7 @@ def call_llm(system_prompt: str, user_prompt: str, max_tokens: int = 250, temp: 
     )
     for attempt in range(2):
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with urllib.request.urlopen(req, timeout=120 if use_think else 60) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             if config.get("debug_mode"):
                 u = data.get("usage") or {}
@@ -1233,7 +1240,7 @@ def process_event(info: dict):
     style = f" Style requirement: {config['custom_style_prompt']}." if config.get("custom_style_prompt") else ""
     avoid = f" Avoid repeating recent phrases: {' | '.join(list(recent_lines)[-4:])}." if recent_lines else ""
 
-    is_priority = event in ("UNIQUE_SIGHTED", "ADVISOR_ALERT", "PLAYER_CHAT", "XOM_ACT", "MUTATION", "NEW_GOD", "UNRAND_SIGHTED")
+    is_priority = event in ("UNIQUE_SIGHTED", "ADVISOR_ALERT", "PLAYER_CHAT", "XOM_ACT", "MUTATION", "NEW_GOD", "UNRAND_SIGHTED", "PLAYER_DEATH", "PLAYER_WIN", "PLAYER_FLEE")
     if event == "SPECTATOR_TICK":
         now_ts = time.time()
         if (now_ts - getattr(process_event, "_last_spec_ts", 0.0)) < 10.0:
@@ -1413,6 +1420,12 @@ def process_event(info: dict):
 
         elif event in ("XOM_ACT", "MUTATION", "NEW_GOD", "PIETY_CHANGE"):
             detail = info.get("LOG") or info.get("DETAIL") or ""
+            if event == "MUTATION":
+                mut_kind = info.get("KIND", "")
+                if mut_kind == "temporary":
+                    detail = f"{detail} (temporary transient mutation from Abyssal/malmutate energy)"
+                elif mut_kind == "permanent":
+                    detail = f"{detail} (permanent mutation)"
             if event == "XOM_ACT" or god == "Xom":
                 speaker = "Xom"
                 color = "lightmagenta"
@@ -1474,7 +1487,90 @@ def process_event(info: dict):
                     speak_tts("SPECTATOR", spec_reply, "Spectator")
             return
 
+        elif event == "PLAYER_DEATH":
+            detail = info.get("LOG") or "You die..."
+            log_snippet = (f" Final moments: {log_hist}." if log_hist != "none" else "")
+            if god != "No God" and config.get("god_chance", 75) > 0:
+                g_lore = "" if ctx_lvl == "lite" else load_god_lore(god)
+                lore_hint = f" Official lore: {g_lore}" if g_lore else ""
+                g_sys = f"You are {god} in Dungeon Crawl Stone Soup.{lore_hint} Your follower {name} ({race} {cls}, XL {xl}, piety {piety}/6) has just died in {loc}. Deliver a dramatic final divine parting line in {lang} (1-2 sentences, 14-28 words).{style}"
+                g_usr = f"Cause of death: {detail}.{log_snippet} Final divine words:"
+                g_rep = call_llm(g_sys, g_usr, max_tokens=200, temp=0.90)
+                if g_rep:
+                    print(f"[PLAYER_DEATH #{req_id}] {god}: {g_rep}")
+                    enqueue_lua_reply(req_id, "yellow", god, g_rep)
+            if config.get("advisor_mode", "emergency") != "off":
+                a_sys = f"You are a blunt Dungeon Crawl Stone Soup tactical advisor. {name} ({race} {cls}, XL {xl}) just died at {loc}. Give a crisp 1-2 sentence post-mortem in {lang} (max 32 words) noting what killed them or what could have saved them.{style}"
+                a_usr = f"Cause: {detail}.{log_snippet} Consumables carried: {latest_context.get('INV', 'unknown')}. Post-mortem:"
+                a_rep = call_llm(a_sys, a_usr, max_tokens=180, temp=0.70)
+                if a_rep:
+                    print(f"[PLAYER_DEATH #{req_id}] Advisor: {a_rep}")
+                    enqueue_lua_reply(req_id + 1, "lightgreen", "Advisor", a_rep)
+            if config.get("spectator_enabled", True):
+                s_sys = f"You are {config['spectator_persona']}. {name} ({race} {cls}, XL {xl}, worshipper of {god}) just died in {loc}! Deliver a memorable, in-character closing broadcast reaction in {lang} (1-2 sentences, max 28 words).{style}"
+                s_usr = f"Death event: {detail}.{log_snippet} Final broadcast line:"
+                s_rep = call_llm(s_sys, s_usr, max_tokens=200, temp=0.95)
+                if s_rep:
+                    print(f"[PLAYER_DEATH #{req_id}] Spectator: {s_rep}")
+                    enqueue_lua_reply(req_id + 2, "lightmagenta", "Spectator", s_rep)
+                    speak_tts("SPECTATOR", s_rep, "Spectator")
+            return
 
+        elif event == "PLAYER_WIN":
+            log_snippet = (f" Final escape moments: {log_hist}." if log_hist != "none" else "")
+            if god != "No God" and config.get("god_chance", 75) > 0:
+                g_lore = "" if ctx_lvl == "lite" else load_god_lore(god)
+                lore_hint = f" Official lore: {g_lore}" if g_lore else ""
+                g_sys = f"You are {god} in Dungeon Crawl Stone Soup.{lore_hint} Your champion {name} ({race} {cls}, XL {xl}, piety {piety}/6) has just escaped the dungeon alive with the Orb of Zot! Deliver a grand, in-character triumphant farewell in {lang} (1-2 sentences, 14-28 words).{style}"
+                g_usr = f"Victory! Escaped with the Orb of Zot.{log_snippet} Divine triumph:"
+                g_rep = call_llm(g_sys, g_usr, max_tokens=200, temp=0.90)
+                if g_rep:
+                    print(f"[PLAYER_WIN #{req_id}] {god}: {g_rep}")
+                    enqueue_lua_reply(req_id, "yellow", god, g_rep)
+            if config.get("advisor_mode", "emergency") != "off":
+                a_sys = f"You are a veteran Dungeon Crawl Stone Soup tactical advisor. {name} ({race} {cls}, XL {xl}) just won the game and escaped with the Orb of Zot! Give a crisp 1-2 sentence congratulatory summary in {lang} (max 30 words).{style}"
+                a_usr = f"Victory with the Orb of Zot!{log_snippet} Advisor closing words:"
+                a_rep = call_llm(a_sys, a_usr, max_tokens=180, temp=0.75)
+                if a_rep:
+                    print(f"[PLAYER_WIN #{req_id}] Advisor: {a_rep}")
+                    enqueue_lua_reply(req_id + 1, "lightgreen", "Advisor", a_rep)
+            if config.get("spectator_enabled", True):
+                s_sys = f"You are {config['spectator_persona']}. {name} ({race} {cls}, XL {xl}, worshipper of {god}) just beat Dungeon Crawl Stone Soup and escaped with the Orb of Zot! Deliver an unforgettable, in-character victory broadcast finale in {lang} (1-2 sentences, max 28 words).{style}"
+                s_usr = f"Victory! Escaped with the Orb of Zot.{log_snippet} Spectator finale:"
+                s_rep = call_llm(s_sys, s_usr, max_tokens=200, temp=0.95)
+                if s_rep:
+                    print(f"[PLAYER_WIN #{req_id}] Spectator: {s_rep}")
+                    enqueue_lua_reply(req_id + 2, "lightmagenta", "Spectator", s_rep)
+                    speak_tts("SPECTATOR", s_rep, "Spectator")
+            return
+
+        elif event == "PLAYER_FLEE":
+            log_snippet = (f" Final moments: {log_hist}." if log_hist != "none" else "")
+            if god != "No God" and config.get("god_chance", 75) > 0:
+                g_lore = "" if ctx_lvl == "lite" else load_god_lore(god)
+                lore_hint = f" Official lore: {g_lore}" if g_lore else ""
+                g_sys = f"You are {god} in Dungeon Crawl Stone Soup.{lore_hint} Your follower {name} ({race} {cls}, XL {xl}, piety {piety}/6) just abandoned the dungeon and fled to the surface empty-handed WITHOUT the Orb of Zot! React in-character with disdain, disgust, or amusement in {lang} (1-2 sentences, 14-28 words).{style}"
+                g_usr = f"Cowardly retreat! Escaped the dungeon without the Orb of Zot.{log_snippet} Divine reaction:"
+                g_rep = call_llm(g_sys, g_usr, max_tokens=200, temp=0.92)
+                if g_rep:
+                    print(f"[PLAYER_FLEE #{req_id}] {god}: {g_rep}")
+                    enqueue_lua_reply(req_id, "yellow", god, g_rep)
+            if config.get("advisor_mode", "emergency") != "off":
+                a_sys = f"You are a pragmatic Dungeon Crawl Stone Soup tactical advisor. {name} ({race} {cls}, XL {xl}) just walked out of the dungeon exit alive without the Orb of Zot. Give a dry, 1-2 sentence closing remark in {lang} (max 30 words) acknowledging they chose survival over glory.{style}"
+                a_usr = f"Escaped alive without the Orb.{log_snippet} Advisor closing words:"
+                a_rep = call_llm(a_sys, a_usr, max_tokens=180, temp=0.75)
+                if a_rep:
+                    print(f"[PLAYER_FLEE #{req_id}] Advisor: {a_rep}")
+                    enqueue_lua_reply(req_id + 1, "lightgreen", "Advisor", a_rep)
+            if config.get("spectator_enabled", True):
+                s_sys = f"You are {config['spectator_persona']}. {name} ({race} {cls}, XL {xl}, worshipper of {god}) just chickened out and fled the dungeon exit WITHOUT the Orb of Zot! Mock or tease this anticlimactic exit in {lang} (1-2 sentences, max 28 words).{style}"
+                s_usr = f"Fled the dungeon without the Orb.{log_snippet} Spectator closing roast:"
+                s_rep = call_llm(s_sys, s_usr, max_tokens=200, temp=0.95)
+                if s_rep:
+                    print(f"[PLAYER_FLEE #{req_id}] Spectator: {s_rep}")
+                    enqueue_lua_reply(req_id + 2, "lightmagenta", "Spectator", s_rep)
+                    speak_tts("SPECTATOR", s_rep, "Spectator")
+            return
 
         elif event == "ENTER_FLOOR":
             detail = info.get("DETAIL", f"Arrived at {loc}")
